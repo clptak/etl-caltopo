@@ -58,17 +58,19 @@ test('planTakToCalTopo - a style change in TAK is an update, CalTopo storing the
     assert.deepEqual(planTakToCalTopo([recoloured], [object], { links: [link] }).actions.map(describe), ['update - Trail (l-1) as Shape']);
 });
 
-test('toCalTopo - TAK dashed & dotted lines get CalTopo patterns, a dotted line colours its dots', () => {
-    const line = (style: string) => toCalTopo({
+function styledLine(style: string) {
+    return toCalTopo({
         id: 'l', properties: { callsign: 'Ring', type: 'u-d-f', stroke: '#FF0000', 'stroke-width': 2, 'stroke-opacity': 1, 'stroke-style': style },
         geometry: { type: 'LineString', coordinates: [[-111.6, 35.1], [-111.7, 35.2]] },
     }).properties;
+}
 
-    assert.equal(line('solid').pattern, undefined);
-    assert.equal(line('outlined').pattern, undefined);
-    assert.equal(line('dashed').pattern, 'M0 -1 L0 1,,8,F');
-    assert.deepEqual([line('dotted').pattern, line('dotted').fill], ['M0 -1 L0 1,,8,F', '#FF0000']);
-    assert.equal(line('dashed').fill, undefined);
+test('toCalTopo - TAK dashed & dotted lines get CalTopo patterns, a dotted line colours its dots', () => {
+    assert.equal(styledLine('solid').pattern, undefined);
+    assert.equal(styledLine('outlined').pattern, undefined);
+    assert.equal(styledLine('dashed').pattern, 'M0 -1 L0 1,,8,F');
+    assert.deepEqual([styledLine('dotted').pattern, styledLine('dotted').fill], ['M0 -1 L0 1,,8,F', '#FF0000']);
+    assert.equal(styledLine('dashed').fill, undefined);
 
 });
 

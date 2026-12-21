@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert';
-import { positionReport } from '../lib/pli.js';
-import type { PLIConfig } from '../lib/pli.js';
+import type { Static } from '@sinclair/typebox';
+import { OutgoingMessageType } from '@tak-ps/etl';
+import { positionReport, PLIConfig } from '../lib/pli.js';
 
 const NOW = Date.parse('2026-06-01T12:00:00Z');
 
-const CONFIG: PLIConfig = {
+const CONFIG: Static<typeof PLIConfig> = {
     ConnectKeys: [
         { Name: 'Volunteers', ConnectKey: 'KEY-VOL', CallsignContains: ['CCSO-SAR'] },
         { Name: 'Sworn', ConnectKey: 'KEY-SWORN', CallsignContains: ['mcso'] },
@@ -14,9 +15,9 @@ const CONFIG: PLIConfig = {
     DevicesOnly: true,
 };
 
-function pli(callsign: string, props: Record<string, unknown> = {}, geometry: Record<string, unknown> = { type: 'Point', coordinates: [-105.6, 40.3, 2900] }) {
+function pli(callsign: string, props: Record<string, unknown> = {}, geometry?: Record<string, unknown>) {
     return {
-        type: 'feature',
+        type: OutgoingMessageType.Feature,
         xml: '<event/>',
         geojson: {
             id: `ANDROID-${callsign}`,
@@ -33,12 +34,12 @@ function pli(callsign: string, props: Record<string, unknown> = {}, geometry: Re
                 status: { battery: '88' },
                 ...props,
             },
-            geometry,
+            geometry: geometry ?? { type: 'Point', coordinates: [-105.6, 40.3, 2900] },
         },
     };
 }
 
-function report(message: ReturnType<typeof pli>, config: PLIConfig = CONFIG) {
+function report(message: ReturnType<typeof pli>, config: Static<typeof PLIConfig> = CONFIG) {
     // @ts-expect-error sample message is a partial OutgoingFeatureMessage
     return positionReport(message, config, NOW);
 }

@@ -30,11 +30,8 @@ export const PLIConfig = Type.Object({
     description: 'Forward TAK positions (PLI) to CalTopo Trackable Devices - subscribe the Layer to feature:* and add an Outgoing filter to keep the volume down',
 });
 
-export type ConnectKeyRule = Static<typeof ConnectKeyRule>;
-export type PLIConfig = Static<typeof PLIConfig>;
-
 export type PositionReport = {
-    rule: ConnectKeyRule;
+    rule: Static<typeof ConnectKeyRule>;
     id: string;
     lat: number;
     lng: number;
@@ -46,7 +43,7 @@ export type PositionReport = {
  */
 export function positionReport(
     message: Static<typeof OutgoingFeatureMessage>,
-    config: PLIConfig,
+    config: Static<typeof PLIConfig>,
     now = Date.now(),
 ): PositionReport | { skip: string } {
     const feature = message.geojson;
@@ -63,17 +60,19 @@ export function positionReport(
     if (Number.isFinite(stale) && stale < now) return { skip: `stale since ${props.stale}` };
 
     const callsign = (props.callsign || '').trim();
-    if (!callsign) return { skip: 'no callsign' };
+    if (callsign === '') return { skip: 'no callsign' };
 
     const lower = callsign.toLowerCase();
     const rule = config.ConnectKeys.find((r) => {
-        return !r.CallsignContains.length || r.CallsignContains.some((value) => lower.includes(value.toLowerCase()));
+        return r.CallsignContains.length === 0 || r.CallsignContains.some((value) => lower.includes(value.toLowerCase()));
     });
     if (!rule) return { skip: `callsign ${callsign} matches no Connect Key rule` };
 
     // A TAK client without a GPS fix reports 0,0 - CalTopo refuses it ("Report uses null location")
-    const [lng, lat] = feature.geometry.coordinates as number[];
-    if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) return { skip: 'no GPS fix' };
+    const [lng, lat] = feature.geometry.coordinates;
+    if (typeof lat !== 'number' || typeof lng !== 'number' || !Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) {
+        return { skip: 'no GPS fix' };
+    }
 
     return { rule, id: callsign, lat, lng };
 }

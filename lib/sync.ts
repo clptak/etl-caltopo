@@ -1,13 +1,32 @@
 import { createHash } from 'node:crypto';
 import type { Static } from '@sinclair/typebox';
 import type { TeamMapFeature } from './caltopo.js';
-import type { MissionFeature } from './mission.js';
+import { MissionFeature } from './mission.js';
 import { ICONS } from './style.js';
 import type { IconIndex } from './style.js';
 
 type CalTopoFeature = Static<typeof TeamMapFeature>;
+type TakFeature = Static<typeof MissionFeature>;
 
-const GEOMETRIES = ['Point', 'LineString', 'Polygon'];
+const GEOMETRIES = new Set(['Point', 'LineString', 'Polygon']);
+
+function hex(value: unknown): string | undefined {
+    return typeof value === 'string' && /^#?[0-9a-f]{6}$/i.test(value) ? value.replace(/^#?/, '#').toUpperCase() : undefined;
+}
+
+function number(value: unknown): number | undefined {
+    return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function geometryType(geometry: unknown): string | undefined {
+    if (typeof geometry !== 'object' || geometry === null || !('type' in geometry)) return undefined;
+    return typeof geometry.type === 'string' ? geometry.type : undefined;
+}
+
+function geometryCoordinates(geometry: unknown): unknown {
+    if (typeof geometry !== 'object' || geometry === null || !('coordinates' in geometry)) return undefined;
+    return geometry.coordinates;
+}
 
 /**
  * A TAK item and the CalTopo object it is synced with - the hashes are of each side's
@@ -71,11 +90,11 @@ function round(coordinates: unknown): unknown {
     if (typeof coordinates === 'number') return Math.round(coordinates * 1e6) / 1e6;
     if (!Array.isArray(coordinates)) return coordinates;
 
-    if (coordinates.length && typeof coordinates[0] === 'number') {
-        return coordinates.slice(0, 2).map(round);
+    if (coordinates.length > 0 && typeof coordinates[0] === 'number') {
+        return coordinates.slice(0, 2).map((c) => round(c));
     }
 
-    return coordinates.map(round);
+    return coordinates.map((c) => round(c));
 }
 
 function text(value: unknown): string {
@@ -87,7 +106,7 @@ function isAssignments(folder: string | undefined): boolean {
 }
 
 /** Lines & polygons in the TAK Assignments folder become CalTopo Assignments */
-export function isAssignment(feature: MissionFeature, folder: string | undefined): boolean {
+export function isAssignment(feature: TakFeature, folder: string | undefined): boolean {
     return isAssignments(folder) && feature.geometry.type !== 'Point';
 }
 
@@ -96,8 +115,8 @@ export function isAssignment(feature: MissionFeature, folder: string | undefined
  * are a CalTopo class rather than a Folder. A Point in the Assignments folder can not be an
  * Assignment, so it stays at the top level of the Map
  */
-export function calTopoFolder(feature: MissionFeature, folder: string | undefined): string {
-    if (!folder || isAssignments(folder)) return '';
+export function calTopoFolder(feature: TakFeature, folder: string | undefined): string {
+    if (folder === undefined || folder === '' || isAssignments(folder)) return '';
     return folder.trim();
 }
 
@@ -117,7 +136,7 @@ export const PATTERNS: Record<string, string> = {
  * a probability ring) becomes its closed outer ring as a LineString, as CalTopo colours a
  * pattern's dots with the fill and a transparent fill hides them
  */
-export function calTopoGeometry(feature: MissionFeature): { type: string; coordinates: unknown } {
+export function calTopoGeometry(feature: TakFeature): { type: string; coordinates: unknown } {
     const { type, coordinates } = feature.geometry;
     const opacity = feature.properties['fill-opacity'];
     const filled = typeof feature.properties.fill === 'string' && (typeof opacity !== 'number' || opacity > 0);
@@ -134,12 +153,9 @@ export function calTopoGeometry(feature: MissionFeature): { type: string; coordi
  * LineString and the line & fill of a filled Polygon. Keys are CalTopo's, in a fixed order so the
  * same style always hashes the same
  */
-export function calTopoStyle(feature: MissionFeature, icons: IconIndex = ICONS): Record<string, unknown> {
+export function calTopoStyle(feature: TakFeature, icons: IconIndex = ICONS): Record<string, unknown> {
     const props = feature.properties;
     const style: Record<string, unknown> = {};
-
-    const hex = (value: unknown) => typeof value === 'string' && /^#?[0-9a-f]{6}$/i.test(value) ? value.replace(/^#?/, '#').toUpperCase() : undefined;
-    const number = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 
     const geometry = calTopoGeometry(feature);
 
@@ -173,7 +189,7 @@ function remarks(value: unknown): string {
     return remark === 'None' ? '' : remark;
 }
 
-export function canonicalTak(feature: MissionFeature, folder?: string): Canonical {
+export function canonicalTak(feature: TakFeature, folder?: string): Canonical {
     return {
         geometry: calTopoGeometry(feature),
         title: text(feature.properties.callsign),
@@ -185,24 +201,29 @@ export function canonicalTak(feature: MissionFeature, folder?: string): Canonica
 
 /** folderTitles maps CalTopo Folder IDs to their titles */
 export function canonicalCalTopo(feature: CalTopoFeature, folderTitles: Map<string, string> = new Map()): Canonical {
-    const props = feature.properties as Record<string, unknown>;
+    const props: Record<string, unknown> = { ...feature.properties };
     const assignment = props.class === 'Assignment';
+    const type = geometryType(feature.geometry);
 
     // The same keys calTopoStyle() writes for this geometry, read back from the object
-    const keys = feature.geometry?.type === 'Point' ? ['marker-symbol', 'marker-color']
-        : feature.geometry?.type === 'Polygon' ? ['stroke', 'stroke-width', 'stroke-opacity', 'pattern', 'fill', 'fill-opacity']
+    const keys = type === 'Point' ? ['marker-symbol', 'marker-color']
+        : type === 'Polygon' ? ['stroke', 'stroke-width', 'stroke-opacity', 'pattern', 'fill', 'fill-opacity']
             : ['stroke', 'stroke-width', 'stroke-opacity', 'pattern', 'fill', 'fill-opacity'];
     const style: Record<string, unknown> = {};
     for (const key of keys) {
-        const value = typeof props[key] === 'string' && ['stroke', 'fill'].includes(key) ? String(props[key]).toUpperCase() : props[key];
+        const raw = props[key];
+        const value = typeof raw === 'string' && (key === 'stroke' || key === 'fill') ? raw.toUpperCase() : raw;
         if (value !== undefined && value !== null) style[key] = value;
     }
 
+    const folderId = props.folderId;
+    const folderKey = typeof folderId === 'string' || typeof folderId === 'number' ? String(folderId) : '';
+
     return {
-        geometry: { type: feature.geometry?.type, coordinates: round(feature.geometry?.coordinates) },
+        geometry: { type: type ?? '', coordinates: round(geometryCoordinates(feature.geometry)) },
         title: assignment ? text(props.number) || text(props.title) : text(props.title),
         description: remarks(props.description),
-        folder: assignment ? ASSIGNMENTS : folderTitles.get(String(props.folderId ?? '')) ?? '',
+        folder: assignment ? ASSIGNMENTS : folderTitles.get(folderKey) ?? '',
         style,
     };
 }
@@ -215,7 +236,7 @@ export function hash(canonical: Canonical): string {
  * A TAK item as a CalTopo Marker, Shape or Assignment with its symbol & styling. An
  * Assignment is numbered after its callsign and starts as a DRAFT
  */
-export function toCalTopo(feature: MissionFeature, folder?: string): CalTopoWrite {
+export function toCalTopo(feature: TakFeature, folder?: string): CalTopoWrite {
     const canonical = canonicalTak(feature, folder);
 
     const properties: Record<string, unknown> = isAssignment(feature, folder) ? {
@@ -240,17 +261,17 @@ export function toCalTopo(feature: MissionFeature, folder?: string): CalTopoWrit
     }
 
     const write: CalTopoWrite = { type: 'Feature', geometry: canonical.geometry, properties };
-    if (canonical.folder && canonical.folder !== ASSIGNMENTS) write.folder = canonical.folder;
+    if (canonical.folder !== '' && canonical.folder !== ASSIGNMENTS) write.folder = canonical.folder;
 
     return write;
 }
 
 /** Why a Mission item is never synced to CalTopo, or undefined if it is */
-export function unsupported(feature: MissionFeature): string | undefined {
+export function unsupported(feature: TakFeature): string | undefined {
     const props = feature.properties;
 
-    if (feature.id.startsWith('ANDROID-') || props.takv || props.group) return 'TAK client position';
-    if (!GEOMETRIES.includes(feature.geometry.type)) return `${feature.geometry.type} geometry`;
+    if (feature.id.startsWith('ANDROID-') || props.takv !== undefined || props.group !== undefined) return 'TAK client position';
+    if (!GEOMETRIES.has(feature.geometry.type)) return `${feature.geometry.type} geometry`;
 
     return undefined;
 }
@@ -272,7 +293,7 @@ export function unsupported(feature: MissionFeature): string | undefined {
  *
  * folders maps TAK item UIDs to the name of the Mission folder they are in
  */
-export function planTakToCalTopo(tak: MissionFeature[], caltopo: CalTopoFeature[], state: SyncState, folders: Map<string, string> = new Map()): Plan {
+export function planTakToCalTopo(tak: TakFeature[], caltopo: CalTopoFeature[], state: SyncState, folders: Map<string, string> = new Map()): Plan {
     const actions: Action[] = [];
     const warnings: string[] = [];
 
@@ -285,10 +306,10 @@ export function planTakToCalTopo(tak: MissionFeature[], caltopo: CalTopoFeature[
     const existingFolders = new Set([...folderTitles.values()].map((t) => t.toLowerCase()));
     const newFolders = new Set<string>();
 
-    const synced: MissionFeature[] = [];
+    const synced: TakFeature[] = [];
     for (const feature of tak) {
         const reason = unsupported(feature);
-        if (reason) {
+        if (reason !== undefined) {
             actions.push({ op: 'skip', id: feature.id, title: text(feature.properties.callsign), reason });
         } else {
             synced.push(feature);
@@ -302,7 +323,7 @@ export function planTakToCalTopo(tak: MissionFeature[], caltopo: CalTopoFeature[
 
         // Only an object the sync writes needs its CalTopo Folder - an adopted one already has one
         const writes = link ? link.origin === 'tak' : !objects.has(feature.id);
-        if (writes && canonical.folder && canonical.folder !== ASSIGNMENTS && !existingFolders.has(canonical.folder.toLowerCase())) {
+        if (writes && canonical.folder !== '' && canonical.folder !== ASSIGNMENTS && !existingFolders.has(canonical.folder.toLowerCase())) {
             newFolders.add(canonical.folder);
         }
 
@@ -331,24 +352,27 @@ export function planTakToCalTopo(tak: MissionFeature[], caltopo: CalTopoFeature[
                 caltopo: link.caltopo,
                 title: canonical.title,
                 takHash: hash(canonical),
-                from: String(object.properties.class ?? ''),
+                from: object.properties.class ?? '',
                 conflict: hash(canonicalCalTopo(object, folderTitles)) !== link.caltopoHash,
                 write: toCalTopo(feature, folder),
             });
-        } else if (objects.has(feature.id)) {
-            const caltopoHash = hash(canonicalCalTopo(objects.get(feature.id)!, folderTitles));
-
-            actions.push({
-                op: 'adopt',
-                tak: feature.id,
-                caltopo: feature.id,
-                title: canonical.title,
-                takHash: hash(canonical),
-                caltopoHash,
-                same: hash(canonical) === caltopoHash,
-            });
         } else {
-            actions.push({ op: 'create', tak: feature.id, title: canonical.title, takHash: hash(canonical), caltopo: toCalTopo(feature, folder) });
+            const existing = objects.get(feature.id);
+            if (existing) {
+                const caltopoHash = hash(canonicalCalTopo(existing, folderTitles));
+
+                actions.push({
+                    op: 'adopt',
+                    tak: feature.id,
+                    caltopo: feature.id,
+                    title: canonical.title,
+                    takHash: hash(canonical),
+                    caltopoHash,
+                    same: hash(canonical) === caltopoHash,
+                });
+            } else {
+                actions.push({ op: 'create', tak: feature.id, title: canonical.title, takHash: hash(canonical), caltopo: toCalTopo(feature, folder) });
+            }
         }
     }
 
@@ -360,16 +384,18 @@ export function planTakToCalTopo(tak: MissionFeature[], caltopo: CalTopoFeature[
     const present = new Set(tak.map((f) => f.id));
     const removed = state.links.filter((l) => l.origin === 'tak' && !present.has(l.tak) && objects.has(l.caltopo));
 
-    if (removed.length && !synced.length) {
+    if (removed.length > 0 && synced.length === 0) {
         warnings.push(`Mission returned no items while ${state.links.length} are linked - not deleting ${removed.length} CalTopo objects`);
     } else {
         for (const link of removed) {
+            const object = objects.get(link.caltopo);
+            if (!object) continue;
             actions.push({
                 op: 'delete',
                 tak: link.tak,
                 caltopo: link.caltopo,
-                title: text(objects.get(link.caltopo)!.properties.title),
-                class: String(objects.get(link.caltopo)!.properties.class ?? ''),
+                title: text(object.properties.title),
+                class: object.properties.class ?? '',
             });
         }
     }
@@ -391,19 +417,19 @@ export function summary(plan: Plan): string {
     const differ = plan.actions.filter((a) => a.op === 'adopt' && !a.same).length;
     const conflicts = plan.actions.filter((a) => a.op === 'update' && a.conflict).length;
 
-    const parts = ['folder', 'create', 'update', 'adopt', 'delete', 'skip'].filter((op) => counts.get(op)).map((op) => {
+    const parts = ['folder', 'create', 'update', 'adopt', 'delete', 'skip'].filter((op) => counts.get(op) !== undefined).map((op) => {
         let part = `${op} ${counts.get(op)}`;
-        if (op === 'adopt' && differ) part += ` (${differ} differ)`;
-        if (op === 'update' && conflicts) part += ` (${conflicts} conflict)`;
+        if (op === 'adopt' && differ > 0) part += ` (${differ} differ)`;
+        if (op === 'update' && conflicts > 0) part += ` (${conflicts} conflict)`;
         return part;
     });
 
-    return parts.length ? parts.join(', ') : 'no changes';
+    return parts.length > 0 ? parts.join(', ') : 'no changes';
 }
 
 /** Where a written object goes, ie: "Shape in Segments" or "Assignment" */
 function placement(write: CalTopoWrite): string {
-    return `${write.properties.class}${write.folder ? ` in ${write.folder}` : ''}`;
+    return `${String(write.properties.class)}${write.folder ? ` in ${write.folder}` : ''}`;
 }
 
 /** One log line for an action */
@@ -416,6 +442,7 @@ export function describe(action: Action): string {
         case 'delete': return `delete - ${action.title || '<untitled>'} (${action.tak})`;
         case 'skip': return `skip - ${action.title || '<untitled>'} (${action.id}): ${action.reason}`;
     }
+    return action satisfies never;
 }
 
 /**
@@ -440,19 +467,20 @@ export function takOrigin(folders: Map<string, string>, layerFolder: string): (u
  * The links with the origin of every item still in the Mission taken from where it is filed - so
  * links saved without knowing (ie: adopted by a new Layer, which has no saved links) are corrected
  */
-export function withOrigins(links: Link[], tak: MissionFeature[], origin: (uid: string) => Link['origin']): Link[] {
+export function withOrigins(links: Link[], tak: TakFeature[], origin: (uid: string) => Link['origin']): Link[] {
     const present = new Set(tak.map((f) => f.id));
     return links.map((l) => present.has(l.tak) ? { ...l, origin: origin(l.tak) } : l);
 }
 
-export function nextLinks(state: SyncState, tak: MissionFeature[], applied: Action[], origin: (uid: string) => Link['origin'] = () => 'caltopo'): Link[] {
+export function nextLinks(state: SyncState, tak: TakFeature[], applied: Action[], origin: (uid: string) => Link['origin'] = () => 'caltopo'): Link[] {
     const links = new Map(state.links.map((l) => [l.tak, l]));
 
     for (const action of applied) {
         if (action.op === 'create') {
             links.set(action.tak, { tak: action.tak, caltopo: action.tak, origin: 'tak', takHash: action.takHash, caltopoHash: action.takHash });
         } else if (action.op === 'update') {
-            const link = links.get(action.tak)!;
+            const link = links.get(action.tak);
+            if (!link) continue;
             links.set(action.tak, { ...link, takHash: action.takHash, caltopoHash: action.takHash });
         } else if (action.op === 'adopt') {
             links.set(action.tak, { tak: action.tak, caltopo: action.caltopo, origin: origin(action.tak), takHash: action.takHash, caltopoHash: action.caltopoHash });
@@ -473,5 +501,5 @@ export function nextLinks(state: SyncState, tak: MissionFeature[], applied: Acti
 export function calTopoToTak(caltopo: CalTopoFeature[], links: Link[]): CalTopoFeature[] {
     const fromTak = new Set(links.filter((l) => l.origin === 'tak').map((l) => l.caltopo));
 
-    return caltopo.filter((f) => !fromTak.has(f.id) && !['Folder', 'AppTrack'].includes(String(f.properties.class)) && f.geometry);
+    return caltopo.filter((f) => !fromTak.has(f.id) && !['Folder', 'AppTrack'].includes(f.properties.class ?? '') && f.geometry !== undefined);
 }

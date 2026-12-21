@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert';
+import type { Static } from '@sinclair/typebox';
 import { planTakToCalTopo, canonicalTak, canonicalCalTopo, hash, toCalTopo, summary, describe, nextLinks, calTopoToTak, takOrigin, withOrigins } from '../lib/sync.js';
-import { folderNames, folderIds } from '../lib/mission.js';
+import { folderNames, folderIds, MissionFeature } from '../lib/mission.js';
 import type { Link } from '../lib/sync.js';
-import type { MissionFeature } from '../lib/mission.js';
 
-function tak(id: string, callsign: string, opts: { coordinates?: unknown, type?: string, remarks?: string, props?: Record<string, unknown> } = {}): MissionFeature {
+function tak(id: string, callsign: string, opts: { coordinates?: unknown, type?: string, remarks?: string, props?: Record<string, unknown> } = {}): Static<typeof MissionFeature> {
     return {
         id,
         properties: { callsign, type: 'u-d-p', remarks: opts.remarks ?? '', ...opts.props },

@@ -12,8 +12,6 @@ export const MissionFeature = Type.Object({
     }),
 });
 
-export type MissionFeature = Static<typeof MissionFeature>;
-
 const MissionFeatures = Type.Object({
     features: Type.Array(MissionFeature),
 });
@@ -78,7 +76,7 @@ export type MissionFolders = {
  * touching it - ie: once CloudTAK lets a Layer read its own Data Sync Mission
  */
 export interface MissionReader {
-    features(guid: string): Promise<MissionFeature[]>;
+    features(guid: string): Promise<Static<typeof MissionFeature>[]>;
 
     /** The Mission folder of each item UID - items outside a folder are absent */
     folders(guid: string): Promise<MissionFolders>;
@@ -99,7 +97,7 @@ export class ProfileTokenReader implements MissionReader {
         this.token = token;
     }
 
-    async features(guid: string): Promise<MissionFeature[]> {
+    async features(guid: string): Promise<Static<typeof MissionFeature>[]> {
         return (await (await this.get(guid, 'cot')).typed(MissionFeatures)).features;
     }
 

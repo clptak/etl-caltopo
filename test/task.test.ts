@@ -15,8 +15,29 @@ process.env.ETL_TOKEN = 'etl.test-token';
 
 const { default: Task } = await import('../task.js');
 
-async function run(base: string, environment: Record<string, unknown>) {
+type JSONSchema = {
+    properties: Record<string, JSONSchema>;
+    anyOf: JSONSchema[];
+    required: string[];
+    default: unknown;
+    enum: unknown[];
+    minimum: number;
+};
+
+async function instance(): Promise<InstanceType<typeof Task>> {
     const task = await Task.init();
+    assert.ok(task instanceof Task);
+    return task;
+}
+
+async function inputSchema(flow: DataFlowType): Promise<JSONSchema> {
+    const task = await instance();
+    const schema: unknown = await task.schema(SchemaType.Input, flow);
+    return schema as JSONSchema;
+}
+
+async function run(base: string, environment: Record<string, unknown>): Promise<Static<typeof Feature.InputFeatureCollection>> {
+    const task = await instance();
 
     const layer = {
         id: 1,
@@ -32,21 +53,20 @@ async function run(base: string, environment: Record<string, unknown>) {
 
     task.client = (verbose: boolean) => new CalTopo({ url: base, verbose });
 
-    let submitted: Static<typeof Feature.InputFeatureCollection> | null = null;
+    const submitted: Static<typeof Feature.InputFeatureCollection>[] = [];
     task.submit = async (fc: Static<typeof Feature.InputFeatureCollection>) => {
-        submitted = fc;
+        submitted.push(fc);
         return true;
     };
 
     await task.control();
 
-    assert.ok(submitted);
-    return submitted as Static<typeof Feature.InputFeatureCollection>;
+    assert.equal(submitted.length, 1);
+    return submitted[0];
 }
 
 test('Input schema - Team Account carries credentials & optional SinceDelta', async () => {
-    const task = await Task.init();
-    const schema = await task.schema(SchemaType.Input, DataFlowType.Incoming);
+    const schema = await inputSchema(DataFlowType.Incoming);
 
     const [map, team] = schema.properties.Source.anyOf;
     assert.deepEqual(Object.keys(map.properties), ['Mode', 'MapId']);
@@ -56,7 +76,7 @@ test('Input schema - Team Account carries credentials & optional SinceDelta', as
 });
 
 test('fromLocations - current position, stale filter, callsign & course', async () => {
-    const task = await Task.init();
+    const task = await instance();
     const now = Date.now();
 
     const features = task.fromLocations([
@@ -86,9 +106,20 @@ test('fromLocations - current position, stale filter, callsign & course', async 
     assert.equal(features[1].properties.stale, new Date(now + 55_000).toISOString());
 });
 
+function marker(id: string, color: unknown) {
+    return { id, type: 'Feature' as const, properties: { title: id, class: 'Marker', creator: 'x', updated: 1, 'marker-color': color }, geometry: { type: 'Point' as const, coordinates: [-105, 39] } };
+}
+
+function shape(id: string, ring: number[][]) {
+    return { id, type: 'Feature' as const, properties: { title: id, class: 'Shape', creator: 'x', updated: 1 }, geometry: { type: 'Polygon' as const, coordinates: [ring] } };
+}
+
+function feature(id: string, geometry: unknown) {
+    return { id, type: 'Feature' as const, properties: { callsign: `Title ${id}`, archived: true }, geometry };
+}
+
 test('fromMap - marker colours with or without # become one #RRGGBB, others are left out', async () => {
-    const task = await Task.init();
-    const marker = (id: string, color: unknown) => ({ id, type: 'Feature', properties: { title: id, class: 'Marker', creator: 'x', updated: 1, 'marker-color': color }, geometry: { type: 'Point', coordinates: [-105, 39] } });
+    const task = await instance();
 
     const features = task.fromMap([marker('plain', 'ff0000'), marker('hashed', '#FFFFFF'), marker('named', 'red'), marker('none', null)] as never);
     assert.deepEqual(features.map((f) => f.properties['marker-color']), ['#FF0000', '#FFFFFF', undefined, undefined]);
@@ -97,8 +128,7 @@ test('fromMap - marker colours with or without # become one #RRGGBB, others are 
 });
 
 test('fromMap - open polygon rings are closed, polygons of under 3 points dropped', async () => {
-    const task = await Task.init();
-    const shape = (id: string, ring: number[][]) => ({ id, type: 'Feature', properties: { title: id, class: 'Shape', creator: 'x', updated: 1 }, geometry: { type: 'Polygon', coordinates: [ring] } });
+    const task = await instance();
 
     const features = task.fromMap([
         shape('open', [[-105, 39, 0, 1], [-104, 39], [-104, 40], [-105.001, 39.001]]),
@@ -112,8 +142,6 @@ test('fromMap - open polygon rings are closed, polygons of under 3 points droppe
 });
 
 test('sendable - Features CloudTAK would reject are kept back and listed by name & reason', async () => {
-    const feature = (id: string, geometry: unknown) => ({ id, type: 'Feature', properties: { callsign: `Title ${id}`, archived: true }, geometry });
-
     const { features, notSent } = await Task.sendable([
         feature('good', { type: 'Point', coordinates: [-105, 39] }),
         feature('open', { type: 'Polygon', coordinates: [[[-105, 39], [-104, 39], [-104, 40], [-105.00001, 39.00001]]] }),
@@ -127,7 +155,7 @@ test('sendable - Features CloudTAK would reject are kept back and listed by name
 });
 
 test('fromMap - folders become paths, markers styled, geometry-less objects dropped', async () => {
-    const task = await Task.init();
+    const task = await instance();
 
     const features = task.fromMap([
         { id: 'folder-1', type: 'Feature', properties: { title: 'Team A', class: 'Folder', creator: 'x', updated: 1 } },
@@ -138,18 +166,18 @@ test('fromMap - folders become paths, markers styled, geometry-less objects drop
 
     assert.deepEqual(features.map((f) => f.id), ['marker-1', 'line-1']);
 
-    const [marker, line] = features;
-    assert.equal(marker.path, '/Team A');
-    assert.equal(marker.properties.type, 'u-d-p');
-    assert.equal(marker.properties.callsign, 'Base');
-    assert.equal(marker.properties.remarks, 'ICP');
-    assert.equal(marker.properties['marker-color'], '#FF0000');
-    assert.equal(marker.properties['marker-opacity'], 1);
-    assert.equal(marker.properties.archived, true);
-    assert.deepEqual(marker.geometry.coordinates, [-105, 39, 0]);
+    const [point, line] = features;
+    assert.equal(point.path, '/Team A');
+    assert.equal(point.properties.type, 'u-d-p');
+    assert.equal(point.properties.callsign, 'Base');
+    assert.equal(point.properties.remarks, 'ICP');
+    assert.equal(point.properties['marker-color'], '#FF0000');
+    assert.equal(point.properties['marker-opacity'], 1);
+    assert.equal(point.properties.archived, true);
+    assert.deepEqual(point.geometry.coordinates, [-105, 39, 0]);
 
     // No marker-symbol - a plain TAK point
-    assert.equal(marker.properties.icon, undefined);
+    assert.equal(point.properties.icon, undefined);
 
     assert.equal(line.path, undefined);
     assert.equal(line.properties.stroke, '#00FF00');
@@ -190,7 +218,7 @@ test('control - SinceDelta is sent as a ms epoch N seconds in the past', async (
 
         assert.equal(api.requests.length, 1);
         const since = api.requests[0].json?.since;
-        assert.equal(typeof since, 'number');
+        assert.ok(typeof since === 'number');
         assert.ok(since >= before - 90_000 && since <= after - 90_000, `since ${since} outside expected window`);
         assert.equal(submitted.features.length, 0);
     } finally {
@@ -228,7 +256,7 @@ type Current = { links?: unknown[], external_ids?: Record<string, string>, metad
  * - patch: false makes the PATCH fail
  */
 async function outgoing(base: string, environment: Record<string, unknown>, records: unknown[], opts: { current?: Current, patch?: boolean } = {}) {
-    const task = await Task.init();
+    const task = await instance();
 
     const layer = {
         id: 1,
@@ -248,7 +276,6 @@ async function outgoing(base: string, environment: Record<string, unknown>, reco
     task.setEphemeral = async (ephem: Record<string, unknown>) => { ephemerals.push(ephem); };
 
     const fetched: Fetched[] = [];
-    // @ts-expect-error loosely typed CloudTAK responses
     task.fetch = async (url: string, init: { method?: string, body?: string } = {}) => {
         const method = init.method ?? 'GET';
         fetched.push({ url, method, body: init.body ? JSON.parse(init.body) : undefined });
@@ -276,7 +303,7 @@ const EVENT = {
     links: [],
     external_ids: {},
     metadata: { caltopo_map: true },
-    geometry: { type: 'Point', coordinates: [-105.6, 40.3, 2900] }
+    geometry: { type: 'Point' as const, coordinates: [-105.6, 40.3, 2900] }
 };
 
 const CREATE = { type: 'event', action: 'create', channels: [1], data: EVENT };
@@ -284,8 +311,7 @@ const CREATE = { type: 'event', action: 'create', channels: [1], data: EVENT };
 const OUTGOING = { AccountId: 'SVC1', TeamId: 'TEAM1', ...CREDS, MapMode: 'sar', MapSharing: 'SECRET', MapLayers: [{ layer: 'mbt' }], MarkerColor: 'FF0000', DEBUG: false };
 
 test('Outgoing schema - Team Account, credentials & map defaults', async () => {
-    const task = await Task.init();
-    const schema = await task.schema(SchemaType.Input, DataFlowType.Outgoing);
+    const schema = await inputSchema(DataFlowType.Outgoing);
 
     assert.deepEqual(Object.keys(schema.properties), ['AccountId', 'TeamId', 'CredentialId', 'CredentialSecret', 'MapEvents', 'MapMode', 'MapSharing', 'MapLayers', 'MarkerColor', 'PLI', 'DEBUG']);
     assert.deepEqual(schema.required, ['MapEvents', 'MapMode', 'MapSharing', 'MapLayers', 'MarkerColor', 'DEBUG']);
@@ -299,7 +325,7 @@ test('Outgoing schema - Team Account, credentials & map defaults', async () => {
 });
 
 test('mapFromEvent - callsign titles the map & marker, remarks and location fill the description', async () => {
-    const task = await Task.init();
+    const task = await instance();
 
     const map = task.mapFromEvent(EVENT, { ...OUTGOING, MapMode: 'cal', MapSharing: 'URL', MapLayers: [{ layer: 'mbh' }, { layer: 'imagery' }], MarkerColor: '#00FF00' } as never);
 
@@ -334,8 +360,9 @@ test('outgoing - event:create creates a Team Map, files its ID under caltopo & l
         assert.equal(api.requests.length, 1);
         assert.equal(api.requests[0].method, 'POST');
         assert.equal(api.requests[0].pathname, '/api/v1/acct/TEAM1/CollaborativeMap');
-        assert.equal((api.requests[0].json?.properties as Record<string, unknown>).title, 'Lost Hiker');
-        assert.equal((api.requests[0].json?.properties as Record<string, unknown>).sharing, 'SECRET');
+        const created = api.requests[0].json?.properties as Record<string, unknown>;
+        assert.equal(created.title, 'Lost Hiker');
+        assert.equal(created.sharing, 'SECRET');
 
         assert.deepEqual(res.fetched.map((f) => `${f.method} ${f.url}`), ['GET /api/core/event/evt-1', 'PATCH /api/core/event/evt-1']);
         assert.deepEqual(res.fetched[1].body, {
@@ -471,10 +498,9 @@ const PLI = {
 };
 
 test('Outgoing schema - a PLI only Layer needs no Team Account settings', async () => {
-    const task = await Task.init();
-    const schema = await task.schema(SchemaType.Input, DataFlowType.Outgoing);
+    const schema = await inputSchema(DataFlowType.Outgoing);
 
-    assert.ok(schema.properties.PLI);
+    assert.ok(schema.properties.PLI !== undefined);
     assert.deepEqual(schema.properties.PLI.properties.Types.default, ['a-f-G']);
     assert.equal(schema.properties.PLI.properties.DevicesOnly.default, true);
     assert.ok(!schema.required.includes('PLI'));
@@ -661,7 +687,7 @@ test('control - Sync writes Folders before their objects, saves links & releases
 
         // Lock taken, then links saved with the lock released
         assert.equal(saved.length, 2);
-        assert.ok(saved[0]['sync:lock']);
+        assert.notEqual(saved[0]['sync:lock'], undefined);
         assert.equal(saved[1]['sync:lock'], undefined);
         const links = (saved[1]['sync:MAP1:mission-1'] as { links: { tak: string, caltopo: string, origin: string }[] }).links;
         assert.deepEqual(links.map((l) => [l.tak, l.caltopo, l.origin]), [['seg-1', 'seg-1', 'tak'], ['asg-1', 'asg-1', 'tak'], ['ipp', 'ipp', 'tak']]);
@@ -722,9 +748,9 @@ test('control - a held lock skips the run, a failed write is retried next run', 
 
         // The failed write is in the pair's status for the plugin to show
         const status = last['sync:status'] as { at: string, pairs: Array<Record<string, unknown>> };
-        assert.ok(status.at);
+        assert.equal(typeof status.at, 'string');
         assert.equal(status.pairs.length, 1);
-        assert.ok(status.pairs[0].at);
+        assert.equal(typeof status.pairs[0].at, 'string');
         assert.deepEqual({ ...status.pairs[0], at: undefined }, {
             MapId: 'READONLY',
             MissionGuid: 'mission-1',
@@ -782,7 +808,7 @@ test('control - Sync sends CalTopo objects to the Layer Data Sync, never what it
 
     try {
         const submitted: Array<{ id: string, properties: { callsign: string } }> = [];
-        await syncRun(api.base, {}, mission, new Map(), 'MAP1', { data: 7, submitted: submitted as unknown[] });
+        await syncRun(api.base, {}, mission, new Map(), 'MAP1', { data: 7, submitted: submitted });
 
         // tak-1 was created in CalTopo from TAK but the mock Map does not return it - CalTopo
         // objects are what goes back, with the Assignment labelled by its number
@@ -798,7 +824,7 @@ test('control - Sync sends CalTopo objects to the Layer Data Sync, never what it
 });
 
 test('fromMap - a mapped CalTopo marker symbol becomes its TAK iconset icon & CoT type', async () => {
-    const task = await Task.init();
+    const task = await instance();
 
     const [cp, plain] = task.fromMap([
         { id: 'cp-1', type: 'Feature', properties: { title: 'ICP', class: 'Marker', creator: 'x', updated: 1, 'marker-symbol': 'cp' }, geometry: { type: 'Point', coordinates: [-111.6, 35.1] } },
@@ -827,7 +853,7 @@ test('control - Sync sends fresh App Tracks to the Connection as live positions,
     try {
         const submitted: unknown[] = [];
         const submissions: Array<{ schema?: string, archive?: boolean, features: Array<{ id: string, properties: { callsign: string } }> }> = [];
-        await syncRun(api.base, {}, [], new Map(), 'MAP1', { data: 7, submitted, submissions: submissions as never, appTracks, seen: { 'also on atak': now - 60_000 } });
+        await syncRun(api.base, {}, [], new Map(), 'MAP1', { data: 7, submitted, submissions, appTracks, seen: { 'also on atak': now - 60_000 } });
 
         // Not in the Data Sync batch
         assert.deepEqual(submitted, []);
@@ -839,12 +865,12 @@ test('control - Sync sends fresh App Tracks to the Connection as live positions,
 
         // A rejected Data Sync submission does not hold back the live positions
         const afterFailure: typeof submissions = [];
-        await syncRun(api.base, {}, [], new Map(), 'MAP1', { data: 7, submissions: afterFailure as never, appTracks, dataSyncFails: true, seen: { 'also on atak': now - 60_000 } });
+        await syncRun(api.base, {}, [], new Map(), 'MAP1', { data: 7, submissions: afterFailure, appTracks, dataSyncFails: true, seen: { 'also on atak': now - 60_000 } });
         assert.deepEqual(afterFailure.map((s) => s.features.length), [1]);
 
         // Without the AppTracks setting nothing is sent
-        const none: unknown[] = [];
-        await syncRun(api.base, {}, [], new Map(), 'MAP1', { data: 7, submissions: none as never });
+        const none: typeof submissions = [];
+        await syncRun(api.base, {}, [], new Map(), 'MAP1', { data: 7, submissions: none });
         assert.deepEqual(none, []);
     } finally {
         await api.close();
@@ -865,7 +891,7 @@ test('outgoing - a forwarded TAK position records its callsign once per refresh 
 });
 
 test('fromMap - non colour fill & stroke values (a finished App Track) are dropped, colours kept', async () => {
-    const task = await Task.init();
+    const task = await instance();
 
     const [track] = task.fromMap([
         { id: 'trk-1', type: 'Feature', properties: { title: 'Caltopo Guy', class: 'Shape', creator: 'x', updated: 1, fill: 'solid', stroke: '#f0f000', 'stroke-width': 2 }, geometry: { type: 'LineString', coordinates: [[-111.6, 35.1, 2100, 1], [-111.7, 35.2, 2100, 2]] } },

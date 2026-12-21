@@ -1,11 +1,12 @@
 import { Type, TSchema, Static } from '@sinclair/typebox';
+import { Value } from '@sinclair/typebox/value';
 import type Lambda from 'aws-lambda';
 import { Feature, CoTParser } from '@tak-ps/node-cot';
 import type { Event, OutgoingFeatureMessage } from '@tak-ps/etl';
-import ETL, { SchemaType, handler as internal, local, DataFlowType, InvocationType, OutgoingMessageType, OutgoingAction } from '@tak-ps/etl';
+import ETL, { SchemaType, handler as internal, local, DataFlowType, InvocationType, OutgoingMessageType, OutgoingAction, SubmitFeatureCollection } from '@tak-ps/etl';
 import { coordEach } from '@turf/meta';
 import { randomUUID } from 'node:crypto';
-import CalTopo, { Credentials, MapObject, MapFeature, LocationFeature, NewMap, MapMode, MapSharing, LOCATION_TTL } from './lib/caltopo.js';
+import CalTopo, { Credentials, MapObject, TeamMapFeature, LocationFeature, LocationPoint, LocationTrack, NewMap, MapMode, MapSharing, LOCATION_TTL } from './lib/caltopo.js';
 import { PLIConfig, positionReport } from './lib/pli.js';
 import { AppTrackConfig, appTrackPosition, recordSeen } from './lib/apptracks.js';
 import type { SeenCallsigns } from './lib/apptracks.js';
@@ -176,8 +177,27 @@ export const CoreEvent = Type.Object({
     })
 });
 
-export type CoreEvent = Static<typeof CoreEvent>;
-export type OutgoingEnv = Static<typeof OutgoingEnv>;
+type InputFeature = Static<typeof Feature.InputFeature>;
+type TeamFeature = Static<typeof TeamMapFeature>;
+type CalTopoGeometryFeature = TeamFeature & { geometry: InputFeature['geometry'] };
+
+function isObject(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null;
+}
+
+function isSeenCallsigns(value: unknown): value is SeenCallsigns {
+    return isObject(value) && Object.values(value).every((v) => typeof v === 'number');
+}
+
+function isSyncState(value: unknown): value is SyncState {
+    return isObject(value) && Array.isArray(value.links);
+}
+
+function hasGeometry(feat: TeamFeature): feat is CalTopoGeometryFeature {
+    return isObject(feat.geometry)
+        && typeof feat.geometry.type === 'string'
+        && Array.isArray(feat.geometry.coordinates);
+}
 
 export default class Task extends ETL {
     static name = 'etl-caltopo';
@@ -189,16 +209,10 @@ export default class Task extends ETL {
         flow: DataFlowType = DataFlowType.Incoming
     ): Promise<TSchema> {
         if (flow === DataFlowType.Incoming) {
-            if (type === SchemaType.Input) {
-                return Env;
-            } else {
-                return MapObject;
-            }
-        } else if (type === SchemaType.Input) {
-            return OutgoingEnv;
-        } else {
-            return Type.Object({});
+            return type === SchemaType.Input ? Env : MapObject;
         }
+
+        return type === SchemaType.Input ? OutgoingEnv : Type.Object({});
     }
 
     /**
@@ -265,7 +279,7 @@ export default class Task extends ETL {
      * Forward a streamed TAK position to CalTopo. A failure is logged rather than thrown - a
      * retried position is already out of date and failures would only fill the dead letter queue
      */
-    async forwardPosition(caltopo: CalTopo, message: Static<typeof OutgoingFeatureMessage>, env: OutgoingEnv): Promise<void> {
+    async forwardPosition(caltopo: CalTopo, message: Static<typeof OutgoingFeatureMessage>, env: Static<typeof OutgoingEnv>): Promise<void> {
         if (!env.PLI) {
             if (env.DEBUG) console.log(`ok - skip - feature ${message.geojson.id} as PLI is not configured`);
             return;
@@ -294,8 +308,9 @@ export default class Task extends ETL {
      */
     async recordCallsign(callsign: string): Promise<void> {
         try {
-            const ephemeral = { ...((await this.fetchLayer()).outgoing?.ephemeral ?? {}) } as Record<string, unknown>;
-            const seen = recordSeen((ephemeral[SEEN_KEY] ?? {}) as SeenCallsigns, callsign);
+            const ephemeral: Record<string, unknown> = { ...(await this.fetchLayer()).outgoing?.ephemeral };
+            const previous = ephemeral[SEEN_KEY];
+            const seen = recordSeen(isSeenCallsigns(previous) ? previous : {}, callsign);
             if (!seen) return;
 
             await this.setEphemeral({ ...ephemeral, [SEEN_KEY]: seen }, DataFlowType.Outgoing);
@@ -308,7 +323,7 @@ export default class Task extends ETL {
      * The Team Account settings event:create needs - optional in the schema for PLI only Layers,
      * undefined unless all are set
      */
-    static teamAccount(env: OutgoingEnv): { TeamId: string, CredentialId: string, CredentialSecret: string } | undefined {
+    static teamAccount(env: Static<typeof OutgoingEnv>): { TeamId: string, CredentialId: string, CredentialSecret: string } | undefined {
         const { AccountId, TeamId, CredentialId, CredentialSecret } = env;
 
         if (!AccountId || !TeamId || !CredentialId || !CredentialSecret) return undefined;
@@ -317,7 +332,7 @@ export default class Task extends ETL {
     }
 
     /** The current state of a CoreEvent - the Layer needs the event:read permission */
-    async coreEvent(id: string): Promise<CoreEvent> {
+    async coreEvent(id: string): Promise<Static<typeof CoreEvent>> {
         try {
             return this.type(CoreEvent, await this.fetch(`/api/core/event/${id}`));
         } catch (err) {
@@ -328,7 +343,7 @@ export default class Task extends ETL {
     /**
      * Map titled after the CoreEvent callsign with a single Marker at its location
      */
-    mapFromEvent(core: CoreEvent, env: OutgoingEnv): Static<typeof NewMap> {
+    mapFromEvent(core: Static<typeof CoreEvent>, env: Static<typeof OutgoingEnv>): Static<typeof NewMap> {
         const description = [
             core.remarks,
             core.location ? `Location: ${core.location}` : ''
@@ -369,12 +384,12 @@ export default class Task extends ETL {
      * PATCH replaces the links array, so the current links are re-sent with the Map appended.
      * A failure is logged rather than thrown - a retry would create a second Map
      */
-    async record(core: CoreEvent, id: string, url: string, sharing: MapSharing): Promise<void> {
+    async record(core: Static<typeof CoreEvent>, id: string, url: string, sharing: MapSharing): Promise<void> {
         const body: Record<string, unknown> = {
             external_id: { system: EXTERNAL_SYSTEM, value: id }
         };
 
-        const links = core.links || [];
+        const links = core.links ?? [];
         if (sharing !== MapSharing.PRIVATE && !links.some((l) => l.url === url)) {
             body.links = [...links, { name: 'CalTopo Map', url }];
         }
@@ -404,14 +419,16 @@ export default class Task extends ETL {
             return;
         }
 
-        let features: Static<typeof Feature.InputFeature>[];
+        let features: InputFeature[];
         if (env.Source.Mode === 'Map') {
+            // oxlint-disable-next-line unicorn/no-array-callback-reference -- CalTopo.map is not Array#map
             features = this.fromMap(await caltopo.map(env.Source.MapId));
         } else {
             console.log(`ok - requesting shared locations for ${env.Source.AccountId}`);
 
-            const since = env.Source.SinceDelta
-                ? Date.now() - env.Source.SinceDelta * 1000
+            const delta = env.Source.SinceDelta ?? 0;
+            const since = delta !== 0
+                ? Date.now() - delta * 1000
                 : undefined;
 
             features = this.fromLocations(await caltopo.locations(env.Source, { since }));
@@ -443,12 +460,12 @@ export default class Task extends ETL {
      */
     async sync(caltopo: CalTopo, source: Static<typeof SyncSource>, verbose: boolean): Promise<void> {
         const reader = this.missionReader(source);
-        const ephemeral = { ...((await this.fetchLayer()).incoming?.ephemeral ?? {}) as Record<string, unknown> };
+        const ephemeral: Record<string, unknown> = { ...(await this.fetchLayer()).incoming?.ephemeral };
         const statuses: PairStatus[] = [];
 
         if (!source.DryRun) {
             const lock = Number(ephemeral[SYNC_LOCK]);
-            if (lock && Date.now() - lock < SYNC_LOCK_TTL) {
+            if (Number.isFinite(lock) && lock > 0 && Date.now() - lock < SYNC_LOCK_TTL) {
                 console.log(`ok - skip - a sync started ${Math.round((Date.now() - lock) / 1000)}s ago is still running`);
                 return;
             }
@@ -460,7 +477,8 @@ export default class Task extends ETL {
             for (const pair of source.Pairs) {
                 const key = `sync:${pair.MapId}:${pair.MissionGuid}`;
                 const label = `${source.DryRun ? 'dry run' : 'sync'} ${pair.MissionGuid} -> ${pair.MapId}`;
-                const state = (ephemeral[key] as SyncState | undefined) ?? { links: [] };
+                const saved = ephemeral[key];
+                const state: SyncState = isSyncState(saved) ? saved : { links: [] };
                 const status = pairStatus(pair, source.DryRun);
                 statuses.push(status);
 
@@ -475,11 +493,14 @@ export default class Task extends ETL {
                     const failures = [missionRead, foldersRead, mapRead]
                         .filter((r): r is PromiseRejectedResult => r.status === 'rejected')
                         .map((r) => r.reason instanceof Error ? r.reason.message : String(r.reason));
-                    if (failures.length) throw new Error(failures.join(' | '));
+                    if (failures.length > 0) throw new Error(failures.join(' | '));
+                    if (missionRead.status !== 'fulfilled' || foldersRead.status !== 'fulfilled' || mapRead.status !== 'fulfilled') {
+                        throw new Error('unreachable');
+                    }
 
-                    const mission = (missionRead as PromiseFulfilledResult<Awaited<ReturnType<MissionReader['features']>>>).value;
-                    const folders = (foldersRead as PromiseFulfilledResult<Awaited<ReturnType<MissionReader['folders']>>>).value;
-                    const map = (mapRead as PromiseFulfilledResult<Awaited<ReturnType<CalTopo['teamMap']>>>).value;
+                    const mission = missionRead.value;
+                    const folders = foldersRead.value;
+                    const map = mapRead.value;
 
                     // Items filed under the Layer's own Mission folder came from CalTopo, all others from TAK
                     const origin = takOrigin(folders.ids, `layer-${(await this.fetchLayer()).id}`);
@@ -492,7 +513,7 @@ export default class Task extends ETL {
                     for (const warning of plan.warnings) console.log(`warn - ${warning}`);
 
                     if (source.DryRun) {
-                        if (verbose) for (const action of plan.actions) console.log(`  ${describe(action)}`);
+                        this.logPlan(plan, verbose);
                         Object.assign(status, await this.toTak(source, map, state.links, true));
                         status.appTracks = await this.appTracks(source, map, true);
                         continue;
@@ -534,9 +555,10 @@ export default class Task extends ETL {
      */
     async toTak(source: Static<typeof SyncSource>, map: Awaited<ReturnType<CalTopo['teamMap']>>, links: SyncState['links'], dryRun: boolean): Promise<{ toTak: number, notSent?: NotSent[] }> {
         const layer = await this.fetchLayer();
-        const data = (layer.incoming as { data?: number | null } | undefined)?.data;
+        const incoming = layer.incoming;
+        const data = isObject(incoming) && 'data' in incoming && typeof incoming.data === 'number' ? incoming.data : null;
 
-        if (!data) {
+        if (data === null) {
             console.log('ok - skip - CalTopo -> TAK: the Layer has no Data Sync');
             return { toTak: 0 };
         } else if (source.Pairs.length !== 1) {
@@ -545,17 +567,17 @@ export default class Task extends ETL {
         }
 
         const objects = calTopoToTak(map, links);
-        const { features, notSent } = await Task.sendable(this.fromMap(objects as Static<typeof MapFeature>[]));
+        const { features, notSent } = await Task.sendable(this.fromMap(objects));
         for (const skip of notSent) console.log(`warn - CalTopo -> TAK: not sent ${skip.title} (${skip.id}): ${skip.reason}`);
 
         if (dryRun) {
             console.log(`ok - dry run CalTopo -> TAK: would send ${features.length} CalTopo objects to Data Sync ${data}`);
-            return { toTak: features.length, ...(notSent.length ? { notSent } : {}) };
+            return { toTak: features.length, ...(notSent.length > 0 ? { notSent } : {}) };
         }
 
         await this.submit({ type: 'FeatureCollection', features });
         console.log(`ok - CalTopo -> TAK: sent ${features.length} CalTopo objects to Data Sync ${data}`);
-        return { toTak: features.length, ...(notSent.length ? { notSent } : {}) };
+        return { toTak: features.length, ...(notSent.length > 0 ? { notSent } : {}) };
     }
 
     /**
@@ -569,7 +591,7 @@ export default class Task extends ETL {
 
         for (const feat of features) {
             try {
-                await CoTParser.from_geojson(feat as Static<typeof Feature.Feature>);
+                await CoTParser.from_geojson(feat);
                 sendable.push(feat);
             } catch (err) {
                 notSent.push({ id: String(feat.id), title: feat.properties.callsign || String(feat.id), reason: err instanceof Error ? err.message : String(err) });
@@ -577,6 +599,12 @@ export default class Task extends ETL {
         }
 
         return { features: sendable, notSent };
+    }
+
+    /** Log each action of a dry-run plan when verbose */
+    logPlan(plan: Plan, verbose: boolean): void {
+        if (!verbose) return;
+        for (const action of plan.actions) console.log(`  ${describe(action)}`);
     }
 
     /** Run one step of a sync, recording rather than throwing its failure */
@@ -600,12 +628,14 @@ export default class Task extends ETL {
         if (!source.AppTracks) return 0;
 
         const layer = await this.fetchLayer();
-        if (!layer.connection) {
+        if (layer.connection === undefined || layer.connection === null) {
             console.log('ok - skip - App Tracks: the Layer has no Connection to send positions to');
             return 0;
         }
 
-        const seen = ((layer.outgoing?.ephemeral as Record<string, unknown> | undefined)?.[SEEN_KEY] ?? {}) as SeenCallsigns;
+        const outgoingEphemeral: Record<string, unknown> = { ...layer.outgoing?.ephemeral };
+        const previous = outgoingEphemeral[SEEN_KEY];
+        const seen = isSeenCallsigns(previous) ? previous : {};
 
         const features = [];
         for (const track of map.filter((f) => f.properties.class === 'AppTrack')) {
@@ -617,7 +647,7 @@ export default class Task extends ETL {
             }
         }
 
-        if (!features.length) return 0;
+        if (features.length === 0) return 0;
 
         if (dryRun) {
             console.log(`ok - dry run App Tracks: would send ${features.map((f) => f.properties.callsign).join(', ')} as live positions`);
@@ -626,7 +656,12 @@ export default class Task extends ETL {
 
         // A schema routes the submission to the Connection rather than the Data Sync - with no
         // Mappings for it every Feature is delivered as CoT. Live positions are not archived
-        await this.submit({ type: 'FeatureCollection', schema: APP_TRACK_SCHEMA, features } as never, { archive: false });
+        const collection: Static<typeof SubmitFeatureCollection> = {
+            type: 'FeatureCollection',
+            schema: APP_TRACK_SCHEMA,
+            features,
+        };
+        await this.submit(collection, { archive: false });
         console.log(`ok - App Tracks: sent ${features.map((f) => f.properties.callsign).join(', ')} as live positions`);
         return features.length;
     }
@@ -639,7 +674,7 @@ export default class Task extends ETL {
     async apply(caltopo: CalTopo, source: Static<typeof SyncSource>, mapId: string, map: Awaited<ReturnType<CalTopo['teamMap']>>, plan: Plan): Promise<Action[]> {
         const folderIds = new Map(map
             .filter((f) => f.properties.class === 'Folder')
-            .map((f) => [String(f.properties.title ?? '').trim().toLowerCase(), f.id]));
+            .map((f) => [(f.properties.title ?? '').trim().toLowerCase(), f.id]));
 
         const save = async (id: string, write: CalTopoWrite) => {
             const properties = { ...write.properties };
@@ -688,16 +723,16 @@ export default class Task extends ETL {
     /**
      * Transform Shared Locations into CloudTAK features at each device's current position
      */
-    fromLocations(locations: Static<typeof LocationFeature>[]): Static<typeof Feature.InputFeature>[] {
+    fromLocations(locations: Static<typeof LocationFeature>[]): InputFeature[] {
         const now = Date.now();
-        const features: Static<typeof Feature.InputFeature>[] = [];
+        const features: InputFeature[] = [];
 
         for (const loc of locations) {
             let coord: number[] | undefined;
-            if (loc.geometry?.type === 'Point') {
+            if (Value.Check(LocationPoint, loc.geometry)) {
                 coord = loc.geometry.coordinates;
-            } else if (loc.geometry?.type === 'LineString' && loc.geometry.coordinates.length) {
-                coord = loc.geometry.coordinates[loc.geometry.coordinates.length - 1];
+            } else if (Value.Check(LocationTrack, loc.geometry)) {
+                coord = loc.geometry.coordinates.at(-1);
             }
 
             if (!coord) continue;
@@ -709,7 +744,7 @@ export default class Task extends ETL {
             const id = String(loc.id);
             const callsign = loc.properties.title || loc.properties.device || id;
 
-            const feat: Static<typeof Feature.InputFeature> = {
+            const feat: InputFeature = {
                 id: `caltopo-loc-${id}`,
                 type: 'Feature',
                 properties: {
@@ -740,34 +775,34 @@ export default class Task extends ETL {
     /**
      * Transform the objects of a single CalTopo map into CloudTAK features
      */
-    fromMap(objects: Static<typeof MapFeature>[]): Static<typeof Feature.InputFeature>[] {
-        const folders: Map<string, Static<typeof MapObject>> = new Map();
+    fromMap(objects: TeamFeature[]): InputFeature[] {
+        const folders = new Map<string, Record<string, unknown>>();
 
         return objects
-            .filter((feat) => {
+            .filter((feat): feat is CalTopoGeometryFeature => {
                 if (feat.properties.class === 'Folder') {
-                    folders.set(feat.id, feat.properties);
+                    folders.set(feat.id, { ...feat.properties });
                     return false;
-                } else {
-                    // SARTopo will send "features" like "Operational Periods" which do not have geometry
-                    return !!feat.geometry;
                 }
+
+                // SARTopo will send "features" like "Operational Periods" which do not have geometry
+                return hasGeometry(feat);
             })
             .map((calFeat) => {
-                const feat: Static<typeof Feature.InputFeature> = {
+                const metadata: Record<string, unknown> = { ...calFeat.properties };
+                const feat: InputFeature = {
                     id: calFeat.id,
                     type: 'Feature',
-                    properties: {
-                        metadata: calFeat.properties
-                    },
+                    properties: { metadata },
                     geometry: calFeat.geometry
                 };
-                const metadata = feat.properties.metadata ?? {};
 
                 // Assignments are labelled by their number rather than a title
-                const label = calFeat.properties.title ?? (calFeat.properties as Record<string, unknown>).number;
-                feat.properties.callsign = label ? String(label) : String(calFeat.properties.class);
-                feat.properties.remarks = calFeat.properties.description ? String(calFeat.properties.description) : '';
+                const label = metadata.title ?? metadata.number;
+                const labelText = typeof label === 'string' || typeof label === 'number' ? String(label) : '';
+                const classText = typeof metadata.class === 'string' ? metadata.class : '';
+                feat.properties.callsign = labelText !== '' ? labelText : classText;
+                feat.properties.remarks = typeof metadata.description === 'string' ? metadata.description : '';
 
                 // CalTopo stores non colour values too (a finished App Track has fill "solid"), which
                 // CloudTAK rejects - failing the whole submission - so only colours are passed on
@@ -779,15 +814,18 @@ export default class Task extends ETL {
 
                 // CalTopo returns points with 4+ coords
                 coordEach(feat.geometry, (coord) => {
-                    return coord.splice(3)
+                    coord.splice(3);
                 });
 
                 // CalTopo can store a polygon ring whose last point is not its first, which
                 // CloudTAK rejects - losing that object - so open rings are closed
                 if (feat.geometry.type === 'Polygon') {
                     for (const ring of feat.geometry.coordinates) {
-                        const [first, last] = [ring[0], ring[ring.length - 1]];
-                        if (first && last && (first[0] !== last[0] || first[1] !== last[1])) ring.push([...first]);
+                        const first = ring.at(0);
+                        const last = ring.at(-1);
+                        if (first !== undefined && last !== undefined && (first[0] !== last[0] || first[1] !== last[1])) {
+                            ring.push([...first]);
+                        }
                     }
                 }
 
@@ -802,9 +840,10 @@ export default class Task extends ETL {
 
                     // CalTopo stores colours with and without the # - CloudTAK rejects a whole
                     // Feature whose colour it cannot parse, so anything else is left out
-                    const color = String(metadata['marker-color'] ?? '').match(/^#?([0-9a-f]{6})$/i);
+                    const markerColor = typeof metadata['marker-color'] === 'string' ? metadata['marker-color'] : '';
+                    const color = markerColor.match(/^#?([0-9a-f]{6})$/i);
                     delete metadata['marker-color'];
-                    if (color) {
+                    if (color !== null) {
                         feat.properties['marker-color'] = `#${color[1].toUpperCase()}`;
                         feat.properties['marker-opacity'] = 1;
                     }
@@ -820,11 +859,12 @@ export default class Task extends ETL {
             })
             // After all Features/Folders have been seperated, apply folder => path transform
             .map((feat) => {
-                const metadata = feat.properties.metadata;
-                if (metadata?.folderId && typeof metadata.folderId === 'string') {
-                    const folder = folders.get(metadata.folderId);
-                    if (folder) {
-                        feat.path = `/${folder.title}`;
+                const folderId = feat.properties.metadata?.folderId;
+                if (typeof folderId === 'string' && folderId !== '') {
+                    const folder = folders.get(folderId);
+                    const title = folder?.title;
+                    if (typeof title === 'string') {
+                        feat.path = `/${title}`;
                     }
                 }
 
@@ -834,6 +874,6 @@ export default class Task extends ETL {
 }
 
 await local(await Task.init(import.meta.url), import.meta.url);
-export async function handler(event: Event = {}) {
-    return await internal(await Task.init(import.meta.url), event);
+export async function handler(event: Event = {}): ReturnType<typeof internal> {
+    return internal(await Task.init(import.meta.url), event);
 }

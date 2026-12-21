@@ -38,8 +38,6 @@ export const AppTrackConfig = Type.Object({
     description: 'Send CalTopo App Tracks to the Connection as live TAK positions - skipped for a callsign a TAK client reported within MaxAge',
 });
 
-export type AppTrackConfig = Static<typeof AppTrackConfig>;
-
 /** How long a TAK position lives - the Sync runs every minute, so this outlives one missed run */
 export const PLI_STALE = 2 * 60 * 1000;
 
@@ -64,15 +62,29 @@ export function recordSeen(seen: SeenCallsigns, callsign: string, now = Date.now
     return next;
 }
 
+function isCoord(value: unknown): value is number[] {
+    return Array.isArray(value) && value.length >= 2 && value.every((n) => typeof n === 'number' || n === undefined);
+}
+
 /** The newest point of a track - CalTopo App Track points are [lng, lat, alt, epoch ms] */
 export function latestPoint(track: CalTopoFeature): { coordinates: number[]; time?: number } | undefined {
-    const points = track.geometry?.type === 'LineString' && Array.isArray(track.geometry.coordinates)
-        ? (track.geometry.coordinates as number[][]).filter((p) => Array.isArray(p) && p.length >= 2)
-        : [];
-    if (!points.length) return undefined;
+    const geometry: unknown = track.geometry;
+    if (typeof geometry !== 'object' || geometry === null) return undefined;
+    if (!('type' in geometry) || geometry.type !== 'LineString') return undefined;
+    if (!('coordinates' in geometry) || !Array.isArray(geometry.coordinates)) return undefined;
 
-    const timed = points.filter((p) => typeof p[3] === 'number');
-    const latest = timed.length ? timed.reduce((a, b) => (b[3] > a[3] ? b : a)) : points[points.length - 1];
+    const raw = geometry.coordinates.filter(isCoord);
+    if (raw.length === 0) return undefined;
+
+    const timed = raw.filter((p: number[]) => typeof p[3] === 'number');
+    const latest = timed.length > 0
+        ? timed.reduce((a: number[], b: number[]) => {
+            const bt = b[3];
+            const at = a[3];
+            return typeof bt === 'number' && typeof at === 'number' && bt > at ? b : a;
+        })
+        : raw.at(-1);
+    if (latest === undefined) return undefined;
 
     return { coordinates: latest, time: typeof latest[3] === 'number' ? latest[3] : undefined };
 }
@@ -90,15 +102,15 @@ export type AppTrackPosition = {
  */
 export function appTrackPosition(
     track: CalTopoFeature,
-    config: AppTrackConfig,
+    config: Static<typeof AppTrackConfig>,
     seen: SeenCallsigns = {},
     now = Date.now(),
 ): AppTrackPosition | { skip: string } {
-    const title = String(track.properties.title ?? '').trim();
-    if (!title) return { skip: 'no title' };
+    const title = (track.properties.title ?? '').trim();
+    if (title === '') return { skip: 'no title' };
 
     const lower = title.toLowerCase();
-    if (config.NameFilter.length && !config.NameFilter.some((v) => v.trim() && lower.includes(v.trim().toLowerCase()))) {
+    if (config.NameFilter.length > 0 && !config.NameFilter.some((v) => v.trim() !== '' && lower.includes(v.trim().toLowerCase()))) {
         return { skip: 'filtered out by NameFilter' };
     }
 
@@ -110,23 +122,23 @@ export function appTrackPosition(
 
     // A 10 digit number in the title is a phone number, not part of the callsign
     const phone = title.match(/\d{10}/)?.[0];
-    let callsign = title.replace(/\d{10}/g, '').replace(/\s+/g, ' ').trim();
+    let callsign = title.replaceAll(/\d{10}/g, '').replaceAll(/\s+/g, ' ').trim();
     let group = config.GroupName;
     let role = config.Role;
 
-    const entry = config.CallsignLookup.find((e) => e.Text && lower.includes(e.Text.toLowerCase()));
+    const entry = config.CallsignLookup.find((e) => e.Text !== '' && lower.includes(e.Text.toLowerCase()));
     if (entry) {
         group = entry.GroupName || group;
         role = entry.Role || role;
-        const text = new RegExp(entry.Text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-        callsign = `${entry.UidPrefix}${callsign.replace(text, '').replace(/\s+/g, ' ').trim()}`;
+        const text = new RegExp(entry.Text.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+        callsign = `${entry.UidPrefix}${callsign.replace(text, '').replaceAll(/\s+/g, ' ').trim()}`;
     }
 
     callsign = callsign.toUpperCase();
 
     // Someone running a TAK client under the track's title or callsign already shows as themselves
     const seenAt = Math.max(seen[lower] ?? 0, seen[callsign.toLowerCase()] ?? 0);
-    if (seenAt && now - seenAt < config.MaxAge * 1000) return { skip: 'also reporting from a TAK client' };
+    if (seenAt > 0 && now - seenAt < config.MaxAge * 1000) return { skip: 'also reporting from a TAK client' };
 
     const time = new Date(latest.time ?? now).toISOString();
 

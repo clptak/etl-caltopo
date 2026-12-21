@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert';
-import { appTrackPosition, latestPoint, recordSeen, PLI_STALE, SEEN_REFRESH } from '../lib/apptracks.js';
-import type { AppTrackConfig } from '../lib/apptracks.js';
+import type { Static } from '@sinclair/typebox';
+import { appTrackPosition, latestPoint, recordSeen, PLI_STALE, SEEN_REFRESH, AppTrackConfig } from '../lib/apptracks.js';
 
 const NOW = Date.parse('2026-10-24T16:30:00Z');
 
-const CONFIG: AppTrackConfig = {
+const CONFIG: Static<typeof AppTrackConfig> = {
     MaxAge: 600,
     GroupName: 'White',
     Role: 'Team Member',

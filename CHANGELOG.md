@@ -12,7 +12,23 @@
 
 ### Unreleased
 
-- :arrow_up: Update Core Dependencies - merged from dfpc-coe v5.18.0
+### v5.22.0
+
+- :arrow_up: Merge upstream through v5.21.0 - `@tak-ps/etl` 11.x (named output schemas), TypeScript 7, OXLint, Node 26
+
+### v5.21.0
+
+- :arrow_up: Update Core Dependencies
+
+### v5.20.1
+
+- :bug: Fix icon property parsing
+
+### v5.20.0
+
+- :arrow_up: Migrate to TS7 for blazing build times
+- :arrow_up: Migrate off ESLint onto OXLint for blazing lint times
+- :bug: Fix numerous small bugs in the codebase surfaced by OXLint
 
 ### v5.19.1
 
@@ -24,6 +40,7 @@
 ### v5.19.0
 
 - :tada: `event:create` only creates a CalTopo Map for CoreEvents flagged `metadata.caltopo_map: true` - set `MapEvents` to `All` for the old behaviour
+- :arrow_up: Update `@tak-ps/etl` to 11.x - Output schemas are published as named schemas, as required by CloudTAK v14
 
 ### v5.18.1
 
@@ -236,4 +253,3 @@
 ### v1.0.0
 
 - :rocket: Initial Approach
-
