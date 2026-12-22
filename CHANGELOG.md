@@ -12,6 +12,10 @@
 
 ### Unreleased
 
+### v5.22.1
+
+- :pencil2: License the fork under AGPL-3.0, keeping the upstream MIT notice in `LICENSE-MIT`
+
 ### v5.22.0
 
 - :arrow_up: Merge upstream through v5.21.0 - `@tak-ps/etl` 11.x (named output schemas), TypeScript 7, OXLint, Node 26

@@ -37,3 +37,9 @@ CloudTAK panel for creating and watching pairs – the ETL works without it.
 
 > **Two rules that can't be undone:** never delete a Data Sync or turn its Mission Sync off –
 > CloudTAK then deletes the TAK Mission. And CalTopo has no undo – read every dry run first.
+
+## License
+
+[AGPL-3.0](LICENSE). Portions from [dfpc-coe/etl-caltopo](https://github.com/dfpc-coe/etl-caltopo)
+are Copyright (c) 2023 Public Safety TAK and were released under the [MIT License](LICENSE-MIT),
+whose notice still applies to them.

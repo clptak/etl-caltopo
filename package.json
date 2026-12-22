@@ -2,7 +2,7 @@
     "name": "coe-caltopo",
     "type": "module",
     "prviate": true,
-    "version": "5.22.0",
+    "version": "5.22.1",
     "description": "",
     "main": "index.js",
     "scripts": {
@@ -11,7 +11,7 @@
         "test": "tsx --test test/*.test.ts"
     },
     "author": "Nick Ingalls <nick@ingalls.ca>",
-    "license": "ISC",
+    "license": "AGPL-3.0-only",
     "engines": {
         "node": ">= 24"
     },
